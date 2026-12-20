@@ -1,7 +1,8 @@
 # pi-prose-watch
 
-This [pi](https://pi.dev) extension checks the tone of a draft one paragraph at a time.
-It appends scores to the agent’s `write` and `edit` results and flags passages for review.
+This [pi](https://pi.dev) extension gives the agent a second opinion on the prose it changed in a writing round.
+It stays quiet while the agent writes.
+At the end of the round, the agent gets at most one tone warning and decides whether to revise.
 
 ```bash
 pi install npm:pi-prose-watch
@@ -12,42 +13,56 @@ Without the key, `prose_watch` refuses to arm any files.
 The extension requests `jev-1.16.0` even if `TYPESAFE_DEFAULT_MODEL` names another model.
 It accepts a score only if the response identifies that exact version.
 
+## A writing round
+
+Before writing, the agent calls `prose_watch` with `action: "on"` and the paths of the prose files.
+The extension resolves `@`, `~`, relative paths and symlinks, so arming `./post.md` again does not restart the round for `post.md`.
+Direct `write` and `edit` calls make no requests to Jev and receive no feedback from the extension.
+
+After the last edit and before the final reply, the agent calls `prose_watch` with `action: "off"`.
+With `paths`, this closes just those files; without `paths`, it closes all armed files.
+The files are disarmed before the check starts, so an optional revision needs no second check.
+Calling `off` again does not repeat the review.
+
 ## Which text goes to Jev?
 
-Before drafting, the agent calls `prose_watch` with `action: "on"` and the paths of the prose files.
-The extension resolves `@`, `~`, relative paths and symlinks, so `post.md` and `./post.md` refer to the same file.
-Only successful, direct `write` and `edit` calls on those files trigger a check.
+The extension takes local snapshots and checks that each successful direct write or edit produced the expected file contents.
+At `off` it compares the surviving changes with the starting draft.
+For example, if a replacement repeats an opening sentence, revises the next one twice and leaves the ending intact, only the changes in the final version of the second sentence qualify.
+The same rule applies to whole-file rewrites.
+The extension excludes deletions, reversions, nested calls and changes made by other tools.
+It uses surrounding text locally to recognise front matter, triple-backtick code blocks, HTML comments and tags.
+These filters are not a secret scanner; do not arm files containing secrets.
 
-For a `write`, the input can be the entire draft.
-For an `edit`, the extension takes each replacement’s `newText` separately, including any context repeated there.
-It never reads the surrounding file or sends `oldText` or the file path to [Jev](https://typesafe.ai).
-It filters out leading front matter, triple-backtick code blocks and HTML tags where it recognises them.
-An isolated edit inside a code block may lack the fences, so do not arm files containing secrets.
-
+An ordinary request sends one changed passage as `state.text`.
+If a rewritten sentence retains a few words, `state.text` can instead be a list of the exact changed fragments in order.
+In that case Jev sees the sentence as written in a separate `state.context` field, with instructions to judge only `state.text`.
+The extension supplies context only if one successful direct write or replacement supplied that entire sentence and it survived intact.
+Otherwise, the fragments qualify separately.
+Neither form sends the path, the old version or surrounding paragraphs.
 The default endpoint is `https://api.typesafe.ai/v1/systemone`.
 Set `TYPESAFE_BASE_URL` only for a trusted service, using a base ending in `/v1`.
 That service receives both the text and the API key.
-Pi saves watched paths in the session and includes short excerpts in tool results.
 
-When drafting ends, `action: "off"` disarms the listed paths or, without paths, all files.
-Reloading, resuming or forking restores the saved list.
+The extension saves only the armed paths in pi’s session, never draft snapshots or excerpts.
+Reloading, resuming, forking or navigating the session tree restores the paths from the active branch and starts tracking from the current files.
+The next `off` reports the gap rather than submitting earlier drafts.
 A new session starts with no files armed.
 
-## Reading the report
+## Reading the result
 
-`edit 2 p1` means the first paragraph of the second replacement in this call.
+A score of 0.70 or higher contributes to one `WARN` across all selected files.
+The warning gives up to three locations and patterns, such as `post.md:8 (staging, 0.81)` for a possible invented reader reaction on line 8.
+It cannot establish who wrote the passage.
+Lower scores produce no suggestion to rewrite.
+
 Blank lines separate paragraphs.
-Each score comes with the start of the passage, even below the threshold of 0.70.
-Below the threshold, a pattern such as `figurative` prompts a brief `reread` suggestion without a flag.
-At or above that threshold, `FLAG` names the pattern Jev picked, if any.
-For example, `staging` can mean inventing a reader’s reaction, and `leap` means substituting a premise in an argument.
-A flag asks the agent to reread the passage; it cannot establish who wrote it.
-
-The report counts additions with no prose and paragraphs shorter than 12 Unicode code points as skips and lists the first four.
-Paragraphs longer than 6,000 UTF-16 units get numbered parts with separate scores.
-Each tool call allows up to 24 requests and 24,000 UTF-16 units of prose, with four requests at a time and a shared ten-second deadline.
-If the next passage exceeds either limit, the report names the first omitted passage and counts the rest.
-A timeout, missing or different model version, or failed request leaves that passage marked `not judged` alongside any scores that did come back.
+Only changed text counts toward the minimum of 12 Unicode code points.
+The extension splits long passages at 6,000 UTF-16 units without breaking surrogate pairs.
+Identical requests, including any context, run only once per `off`.
+All selected files share a budget of 24 requests and 24,000 UTF-16 units including context, with four requests at a time and a ten-second deadline.
+The result counts skipped and omitted passages and reports gaps such as timeouts, unverified responses or changes the extension could not match to a local tool call.
+Snapshots are limited to regular UTF-8 files of at most 512 KiB, and large comparisons that exceed the local work limit are left unscored.
 
 ## License
 

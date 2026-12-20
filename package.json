@@ -1,7 +1,7 @@
 {
   "name": "pi-prose-watch",
-  "version": "0.2.0",
-  "description": "An AI-tone check for pi that runs only while the agent drafts prose: arm a file with prose_watch, and every write or edit to it is judged by Jev, with a likely-AI verdict attached to the tool result",
+  "version": "0.3.0",
+  "description": "A pi extension that checks only the prose changed in a writing round and gives the agent one optional tone warning when the round ends.",
   "type": "module",
   "license": "MIT",
   "author": "wayne930242",
