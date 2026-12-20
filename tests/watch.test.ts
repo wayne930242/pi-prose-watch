@@ -4,18 +4,21 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AI_THRESHOLD, addedText, canonical, chunksOf, createProseWatch, ENTRY_TYPE, type Judge, type Judgement, proseOf } from "../src/index.ts";
+import { AI_THRESHOLD, canonical, createProseWatch, ENTRY_TYPE, jevJudge, type Judge, type Judgement } from "../src/index.ts";
 
-const PROSE = "小安約小華看電影，自己遲到半小時，小華很生氣。小安為什麼遲到？硬要說原因有好幾個，但這些原因都不是道歉的重點。";
+const PROSE = "After lunch I went back to the beach to look for my keys.";
+const SHORT = "昨天我在河堤旁邊找到了一隻迷路的小黑狗";
+const model = "jev-1.16.0";
 
 // Registers the extension against a minimal pi; `judge` stands in for Jev and records what it was sent.
-function harness(verdict: Judgement | Error, env: NodeJS.ProcessEnv = { TYPESAFE_API_KEY: "k", HOME: "/home/u" }, cwd = "/repo") {
+function harness(verdict: Judgement | Error | Judge, env: NodeJS.ProcessEnv = { TYPESAFE_API_KEY: "k", HOME: "/home/u" }, cwd = "/repo") {
 	const sent: string[] = [];
 	const entries: { type: string; customType: string; data: unknown }[] = [];
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	let tool: ToolDefinition | undefined;
-	const judge: Judge = async (text) => {
+	const judge: Judge = async (text, signal) => {
 		sent.push(text);
+		if (typeof verdict === "function") return verdict(text, signal);
 		if (verdict instanceof Error) throw verdict;
 		return verdict;
 	};
@@ -38,7 +41,8 @@ function harness(verdict: Judgement | Error, env: NodeJS.ProcessEnv = { TYPESAFE
 	return { sent, watch, result, handlers, entries, ctx, restart };
 }
 
-const likely: Judgement = { ai: AI_THRESHOLD + 0.1, tell: "filler" };
+const likely: Judgement = { model, ai: AI_THRESHOLD + 0.1, tell: "filler" };
+const low: Judgement = { model, ai: 0.14, tell: "none" };
 
 test("an armed file's write is judged, and a likely-AI verdict is appended to the tool result", async () => {
 	const h = harness(likely);
@@ -46,32 +50,57 @@ test("an armed file's write is judged, and a likely-AI verdict is appended to th
 	const out = await h.result("write", { path: "/repo/drafts/post.md", content: PROSE });
 	assert.deepEqual(h.sent, [PROSE]);
 	assert.equal(out?.content[0]?.text, "ok");
-	assert.match(out?.content[1]?.text ?? "", /passage starting 「小安約小華看電影，自己遲到半小時，小華很」, reads AI-written \(0\.80\); most visibly stock transitions/);
+	const report = out?.content[1]?.text ?? "";
+	assert.match(report, /jev-1\.16\.0/);
+	assert.match(report, /write p1 .*After lunch.*0\.80.*flag.*stock transitions/i);
+	assert.ok(!report.includes(PROSE));
 });
 
-test("an edit sends only the replacement text, never the whole file", async () => {
-	const h = harness(likely);
-	await h.watch({ action: "on", paths: ["/repo/post.md"] });
-	await h.result("edit", { path: "post.md", edits: [{ oldText: "a", newText: PROSE }, { oldText: "b", newText: "第二段補上的句子，長度也要夠，才會被送去判斷。" }] });
-	assert.equal(h.sent.length, 1);
-	assert.match(h.sent[0] ?? "", /^小安約小華[\s\S]*\n\n第二段補上的句子/);
+test("each edit and paragraph gets its own score, including 19 Han characters and two flags", async () => {
+	assert.equal(SHORT.length, 19);
+	for (const gap of ["\n\n", "\r\n \t\r\n", "\n\n\n"]) {
+		const h = harness(async (text) => text === SHORT ? { model, ai: 0.7, tell: "staging" } : text === PROSE ? low : { model, ai: 0.97, tell: "leap" });
+		await h.watch({ action: "on", paths: ["post.md"] });
+		const edits = ["", PROSE + gap + SHORT, "A second reason to leave."].map((newText, i) => ({ oldText: `old-canary-${i}`, newText }));
+		const out = await h.result("edit", { path: "post.md", edits, content: "file-canary" });
+		assert.deepEqual(h.sent, [PROSE, SHORT, edits[2].newText]);
+		const report = out?.content[1]?.text ?? "";
+		assert.match(report, /edit 1 .*skipped.*no prose/i);
+		assert.match(report, /edit 2 p1 .*After lunch.*0\.14/);
+		assert.match(report, /edit 2 p2 .*昨天我.*0\.70.*flag.*Invented reader reaction/i);
+		assert.match(report, /edit 3 p1 .*0\.97.*flag.*Different premises/i);
+		assert.doesNotMatch(report, /canary/);
+	}
 });
 
-test("files never armed, failed calls, and short additions are not sent", async () => {
+test("files never armed and failed calls are ignored; tiny replacements are explicit skips", async () => {
 	const h = harness(likely);
 	await h.watch({ action: "on", paths: ["post.md"] });
 	assert.equal(await h.result("write", { path: "/repo/src/index.ts", content: PROSE }), undefined);
 	assert.equal(await h.result("write", { path: "/repo/post.md", content: PROSE }, true), undefined);
-	assert.equal(await h.result("edit", { path: "/repo/post.md", edits: [{ oldText: "a", newText: "改一個字。" }] }), undefined);
+	const tiny = await h.result("edit", { path: "/repo/post.md", edits: [{ oldText: "a", newText: "改一個字。" }] });
+	assert.match(tiny?.content[1]?.text ?? "", /edit 1 p1 .*skipped.*short/i);
 	assert.equal(await h.result("bash", { path: "/repo/post.md", command: "cat" }), undefined);
 	assert.deepEqual(h.sent, []);
 });
 
-test("a verdict below the threshold adds nothing", async () => {
-	const h = harness({ ai: AI_THRESHOLD - 0.01, tell: "none" });
+test("below threshold remains visible without a flag", async () => {
+	const h = harness({ model, ai: 0.69, tell: "none" });
 	await h.watch({ action: "on", paths: ["post.md"] });
-	assert.equal(await h.result("write", { path: "/repo/post.md", content: PROSE }), undefined);
+	const out = await h.result("write", { path: "/repo/post.md", content: PROSE });
+	assert.match(out?.content[1]?.text ?? "", /write p1 .*0\.69/);
+	assert.doesNotMatch(out?.content[1]?.text ?? "", /flag/i);
 	assert.equal(h.sent.length, 1);
+});
+
+test("low scores with a pattern ask for a reread without flagging the passage", async () => {
+	const h = harness(async (text) => text === SHORT ? low : { model, ai: 0.06, tell: "figurative" });
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const out = await h.result("write", { path: "post.md", content: `${PROSE}\n\n${SHORT}` });
+	const report = out?.content[1]?.text ?? "";
+	assert.match(report, /write p1 .*0\.06 below threshold.*reread.*figurative/i);
+	assert.match(report, /write p2 .*0\.14 below threshold$/);
+	assert.doesNotMatch(report, /flag|figurative verbs/i);
 });
 
 test("off disarms the given paths, or every path without any", async () => {
@@ -111,15 +140,16 @@ test("the armed path matches however pi's write spells it", async () => {
 	assert.equal(canonical("/x", "~", "/no-such-root/u"), "/no-such-root/u");
 });
 
-test("long text is judged in chunks, and a cut is stated", async () => {
-	const paragraph = "甲".repeat(5000);
-	assert.deepEqual(chunksOf(`${paragraph}\n\n${paragraph}`).map((c) => c.length), [5000, 5000]);
-	assert.deepEqual(chunksOf("乙".repeat(13000)).map((c) => c.length), [6000, 6000, 1000]);
-	const h = harness({ ai: 0.9, tell: "contrast" });
+test("long paragraphs split without losing Unicode and the total text budget is explicit", async () => {
+	const paragraph = "甲".repeat(5999) + "🌍" + "乙".repeat(6000);
+	const h = harness(low);
 	await h.watch({ action: "on", paths: ["post.md"] });
-	const out = await h.result("write", { path: "/repo/post.md", content: Array(6).fill(paragraph).join("\n\n") });
-	assert.equal(h.sent.length, 4);
-	assert.match(out?.content.at(-1)?.text ?? "", /only the first 20000 of 30010 characters were judged/);
+	const out = await h.result("write", { path: "post.md", content: `${paragraph}\n\n${paragraph}\n\n${PROSE}` });
+	assert.ok(h.sent.every((text) => text.length <= 6000 && text.isWellFormed()));
+	assert.equal(h.sent.slice(0, 3).join(""), paragraph);
+	assert.ok(h.sent.join("").length <= 24000);
+	assert.match(out?.content[1]?.text ?? "", /write p1 part 3/);
+	assert.match(out?.content[1]?.text ?? "", /truncated.*not judged/i);
 });
 
 test("a nested call is skipped, and an aborted turn adds nothing", async () => {
@@ -131,6 +161,7 @@ test("a nested call is skipped, and an aborted turn adds nothing", async () => {
 	await aborted.watch({ action: "on", paths: ["post.md"] });
 	aborted.ctx.signal = AbortSignal.abort();
 	assert.equal(await aborted.result("write", { path: "/repo/post.md", content: PROSE }), undefined);
+	assert.deepEqual(aborted.sent, []);
 });
 
 test("arming without a TypeSafe key fails instead of watching silently", async () => {
@@ -139,15 +170,123 @@ test("arming without a TypeSafe key fails instead of watching silently", async (
 	await assert.rejects(harness(likely).watch({ action: "on" }), /needs at least one path/);
 });
 
-test("a failed Jev call says the change was not judged", async () => {
-	const h = harness(new Error("TypeSafe 503"));
-	await h.watch({ action: "on", paths: ["~/notes/n.md"] });
-	const out = await h.result("write", { path: "/home/u/notes/n.md", content: PROSE });
-	assert.match(out?.content[1]?.text ?? "", /Jev check failed, this change was not judged: TypeSafe 503/);
+test("failed passages never hide good scores or echo provider content", async (t) => {
+	const answers = { ai: { noul: 0.14 }, tell: { choice: "none" } };
+	const responses = [Response.json({ model, answers }), Response.json({ model: "provider-canary", answers }),
+		new Response("provider-canary", { status: 503 }), new Response("provider-canary"), Response.json({ answers })];
+	t.mock.method(globalThis, "fetch", async () => responses.shift());
+	const h = harness(jevJudge({ TYPESAFE_API_KEY: "test-only" }));
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const out = await h.result("write", { path: "post.md", content: Array(5).fill(PROSE).join("\n\n") });
+	const report = out?.content[1]?.text ?? "";
+	assert.match(report, /1\/5 scored/);
+	assert.match(report, /write p1 .*0\.14/);
+	assert.match(report, /write p2 .*not judged.*model/i);
+	assert.match(report, /write p3 .*not judged.*HTTP 503/);
+	assert.match(report, /write p4 .*not judged/);
+	assert.match(report, /write p5 .*not judged.*model/i);
+	assert.doesNotMatch(report, /canary/);
 });
 
-test("prose excludes front matter, code fences, and tags", () => {
-	assert.equal(proseOf("---\ntitle: x\n---\n正文\n```ts\nconst a = 1;\n```\n<img src=a>結尾"), "正文\n \n 結尾");
-	assert.equal(addedText({ toolName: "write", input: { content: "x" }, isError: false }), "x");
-	assert.equal(addedText({ toolName: "read", input: { path: "x" }, isError: false }), undefined);
+test("each replacement filters its own front matter, code fences and tags", async () => {
+	const h = harness(low);
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const edits = ["```ts\ncode-canary\n```", `---\r\ntitle: title-canary\r\n---\r\n${PROSE}\n<img src=tag-canary>`, "```unterminated", SHORT];
+	const out = await h.result("edit", { path: "post.md", edits: edits.map((newText) => ({ oldText: "old-canary", newText })) });
+	assert.deepEqual(h.sent, [PROSE, SHORT]);
+	assert.doesNotMatch(JSON.stringify(out), /canary/);
+});
+
+test("comparison signs cannot eat a neighbouring paragraph", async () => {
+	const h = harness(low);
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const paragraphs = ["If x < 5, the first condition holds.", SHORT, "If y > 7, the second condition holds."];
+	await h.result("write", { path: "post.md", content: paragraphs.join("\n\n") });
+	assert.deepEqual(h.sent, paragraphs);
+});
+
+test("unspaced comparisons across blank lines preserve all three paragraphs and still filter multiline tags", async () => {
+	const h = harness(low);
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const first = "When n<k the first condition holds.";
+	const last = "When m>j the second condition holds.";
+	const content = `${first}\n \n${SHORT}\n\n${last}\n<img\n src=tag-canary>`;
+	const out = await h.result("write", { path: "post.md", content });
+	assert.deepEqual(h.sent, [first, SHORT, last]);
+	assert.match(out?.content[1]?.text ?? "", /3\/3 scored/);
+	assert.doesNotMatch(JSON.stringify(out), /canary/);
+});
+
+test("an edit can start with a thematic break without losing prose or sending YAML", async () => {
+	const h = harness(low);
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const edits = [
+		`---\n\n${PROSE}\n\n---\n\n${SHORT}`,
+		`---\r\n\r\n# comment\r\ntitle: title-canary\r\ntags:\r\n  - tag-canary\r\n---\r\n${PROSE}`,
+		`---\n${SHORT}\n---`,
+	].map((newText) => ({ oldText: "old-canary", newText }));
+	const out = await h.result("edit", { path: "post.md", edits });
+	assert.deepEqual(h.sent, [PROSE, SHORT, PROSE, SHORT]);
+	assert.match(out?.content[1]?.text ?? "", /4\/4 scored/);
+	assert.doesNotMatch(JSON.stringify(out), /canary/);
+});
+
+test("a score just below the cutoff is never printed as 0.70", async () => {
+	const h = harness({ model, ai: 0.699, tell: "none" });
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const out = await h.result("write", { path: "post.md", content: SHORT });
+	assert.match(out?.content[1]?.text ?? "", /0\.699 below threshold/);
+});
+
+test("seven edits totalling 1,129 characters get separate scores with at most four concurrent requests", async () => {
+	let active = 0;
+	let peak = 0;
+	const signals = new Set<AbortSignal>();
+	const h = harness(async (_text, signal) => {
+		signals.add(signal);
+		peak = Math.max(peak, ++active);
+		await Promise.resolve();
+		active--;
+		return low;
+	});
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const edits = Array.from({ length: 7 }, (_, i) => ({ oldText: `old${i}`, newText: `${i}`.padEnd(i ? 161 : 163, "文") }));
+	const out = await h.result("edit", { path: "post.md", edits });
+	assert.deepEqual(h.sent, edits.map((edit) => edit.newText));
+	assert.equal(h.sent.join("").length, 1129);
+	assert.ok(peak <= 4);
+	assert.equal(signals.size, 1);
+	assert.match(out?.content[1]?.text ?? "", /7\/7 scored/);
+	assert.match(out?.content[1]?.text ?? "", /edit 7 p1 .*0\.14/);
+});
+
+test("a shared deadline stops queued work and reports unfinished passages", async (t) => {
+	const deadline = new AbortController();
+	t.mock.method(AbortSignal, "timeout", (ms: number) => {
+		assert.equal(ms, 10_000);
+		return deadline.signal;
+	});
+	const h = harness(async (_text, signal) => {
+		await Promise.resolve();
+		deadline.abort();
+		signal.throwIfAborted();
+		return low;
+	});
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const out = await h.result("write", { path: "post.md", content: Array(7).fill(PROSE).join("\n\n") });
+	assert.equal(h.sent.length, 4);
+	assert.match(out?.content[1]?.text ?? "", /0\/7 scored/);
+	assert.match(out?.content[1]?.text ?? "", /write p7 .*not judged.*timed out/);
+});
+
+test("the request cap and skipped output stay bounded and visible", async () => {
+	const h = harness(low);
+	await h.watch({ action: "on", paths: ["post.md"] });
+	const out = await h.result("write", { path: "post.md", content: [...Array(500).fill("x"), ...Array(100).fill(PROSE)].join("\n\n") });
+	assert.equal(h.sent.length, 24);
+	const report = out?.content[1]?.text ?? "";
+	assert.match(report, /500 skipped/);
+	assert.match(report, /truncated.*76 .*not judged/i);
+	assert.match(report, /write p525/);
+	assert.ok(report.length < 4000);
 });
